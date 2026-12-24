@@ -3,16 +3,24 @@
 The board can switch the BC-250's ATX supply through PS_ON# (the green wire). A press then turns
 the supply on, and the BC-250 boots because automatic power-on is enabled in its BIOS.
 
-**Status, 2026-12-24:** tested on the WT32-ETH01 with nothing connected to GPIO4 (firmware ca68c89):
+**Status, 2026-12-24:** tested with the basement BC-250 and its ATX supply (firmware ca68c89).
 
-- on and off over HTTP, and the pin reads 0 and 1 to match;
-- a software restart while on: the firmware restored "on" and the pin read 0 afterwards;
-- `do=off` refused without `force=1` when the host cannot be checked;
-- turning on right after a turn-off waits about 5 s.
+| Test | Result |
+|---|---|
+| `do=on` | Supply on, Ethernet link 5 s later, board sees the host up after 33 s |
+| Software restart of the board while the host runs | Host stayed up: seen again 4.6 s after the board's boot, no link drop |
+| `do=off` with the host not checkable | Refused without `force=1` |
+| On right after off (nothing on GPIO4) | Waits about 5 s |
 
-**Not tested yet:** a real supply and the resistors, whether the pin has any gap *during* a restart
-(needs a scope, or a host that stays up through one), a PS press with supply control on, and
-automatic turn-off against a real host (its logic is host-tested in `main/test_host`).
+**Not tested yet:** `do=reset`, a PS press with supply control on, and automatic turn-off against a
+real host (its logic is host-tested in `main/test_host`).
+
+**Seen while wiring:** with 15k fitted by mistake in place of the 330R, the supply did not turn on:
+GPIO4 could only pull PS_ON to about 2.1 V (calculated for a 10k pull-up).
+
+After some restarts the board cannot be reached over Wi-Fi for a few minutes although it is running
+and connected (about 3 minutes on 2026-12-24, also seen on 2026-11-25). Cause unknown. The supply is
+not affected.
 
 ## Wiring
 
@@ -65,6 +73,12 @@ Automatic turn-off needs all of these:
 as one that is off, and loses power.** So does a host left in the BIOS for longer than `psu_off_s`.
 If the host's network port drops its link at shutdown, automatic turn-off never happens; the
 `counting` field in the status JSON shows whether it is running.
+
+## Hard reset
+
+`POST /psu?do=reset` is for a hung host. It cuts the power at once, waits 5 s and turns it back on,
+with no check of what the host is doing: unsaved data is lost. If the board itself loses power
+during the 5 s, the supply stays off until a press.
 
 ## Board resets
 

@@ -1,4 +1,4 @@
-set(reqs esp_eth esp_netif esp_event esp_http_server esp_timer driver lwip nvs_flash esp_wifi bt
+set(reqs esp_eth esp_netif esp_event esp_http_server esp_timer driver lwip nvs_flash esp_wifi bt json
          ota netserial esp-bringup)
 # Optional, private components, used when checked out (or symlinked) under components/:
 #   components/esp-power         frequency scaling and GET /api/power
@@ -13,6 +13,6 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../components/esp-power-ledger/components/power_ledger")
     list(APPEND reqs power_ledger)
 endif()
-idf_component_register(SRCS "main.c" "bt_wake.c" "psu.c" "psu_logic.c"
+idf_component_register(SRCS "main.c" "bt_wake.c" "psu.c" "psu_logic.c" "mcp_rpc.c"
                        INCLUDE_DIRS "."
                        PRIV_REQUIRES ${reqs})

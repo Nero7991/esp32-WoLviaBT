@@ -26,6 +26,7 @@
 #include "bt_wake.h"
 #include "psu.h"
 #include "psu_logic.h"
+#include "mcp_rpc.h"
 #include "ping/ping_sock.h"
 #include "ota_httpd.h"
 #include "netserial.h"
@@ -723,9 +724,11 @@ static esp_err_t eth_start(void)
 }
 
 
-static esp_err_t status_get(httpd_req_t *req)
+#define STATUS_MAX 1536
+
+static void status_json(char *body, size_t len)
 {
-    char body[1536], m[18], bt[768] = "null", rec[200] = "null", psu[96] = "null";
+    char m[18], bt[768] = "null", rec[200] = "null", psu[96] = "null";
     if (s_bt_running) {
         bt_wake_status_json(bt, sizeof(bt));
     }
@@ -740,13 +743,19 @@ static esp_err_t status_get(httpd_req_t *req)
                  psu_auto_pending(&s_psu_auto) ? "true" : "false");
     }
     mac_str(s_target, m);
-    snprintf(body, sizeof(body),
+    snprintf(body, len,
              "{\"app\":\"esp32-wol-via-bt\",\"version\":\"%s\",\"partition\":\"%s\","
              "\"ip\":\"%s\",\"eth_link\":%s,\"wol_target\":\"%s\",\"uptime_s\":%lld,"
              "\"setup\":\"%s\",\"eth_power\":\"%s\",\"psu\":%s,\"recover\":%s,\"bt\":%s}\n",
              ota_running_version(), ota_running_label(), s_ip, s_link_up ? "true" : "false",
              mac_is_set(s_target) ? m : "unset", (long long)(esp_timer_get_time() / 1000000),
              bringup_active() ? bringup_reason() : "", s_ethp_names[s_ethp], psu, rec, bt);
+}
+
+static esp_err_t status_get(httpd_req_t *req)
+{
+    char body[STATUS_MAX];
+    status_json(body, sizeof(body));
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, body);
 }
@@ -928,9 +937,52 @@ static esp_err_t wol_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "magic packet sent\n");
 }
 
+// Shared by /psu and /mcp. action: "on", "off" or "reset". False: refused, msg says why.
+static bool power_action(const char *action, bool force, char *msg, size_t len)
+{
+    if (strcmp(action, "on") == 0) {
+        if (!psu_enabled() && !mac_is_set(s_target)) {
+            snprintf(msg, len, "supply control is off and no Wake-on-LAN target is set");
+            return false;
+        }
+        wake_request();
+        snprintf(msg, len, psu_enabled() ? "turning on" : "magic packet follows");
+        return true;
+    }
+    if (!psu_enabled()) {
+        snprintf(msg, len, "supply control is off, see /setup");
+        return false;
+    }
+    bool reset = strcmp(action, "reset") == 0;
+    xSemaphoreTake(s_eth_mx, portMAX_DELAY);
+    bool silent = s_silent_since_ms >= 0 && now_ms() - s_silent_since_ms >= PSU_MANUAL_SILENT_MS;
+    bool go = reset || force || silent;
+    esp_err_t e = ESP_OK;
+    if (go) {
+        e = psu_set(false, reset ? "reset request" : force ? "request, forced" : "request");
+        psu_auto_reset(&s_psu_auto);
+    }
+    xSemaphoreGive(s_eth_mx);
+    if (!go) {
+        snprintf(msg, len, "host is up or cannot be checked: use force to cut its power");
+        return false;
+    }
+    if (e != ESP_OK) {
+        snprintf(msg, len, "failed: %s", esp_err_to_name(e));
+        return false;
+    }
+    if (reset) {
+        wake_request(); // the wake task holds the turn-on back until the supply was off for 5 s
+    }
+    snprintf(msg, len, reset ? "power cut, back on in 5 s" : "off");
+    return true;
+}
+
 // POST /psu?do=on            same as a wake request
 // POST /psu?do=off[&force=1] release PS_ON. Cuts the host's power, so without force it is refused
 //                            unless the host has been silent for 60 s with the cable link up.
+// POST /psu?do=reset         hard reset: cut the power at once whatever the host is doing, wait 5 s
+//                            (psu_on_wait_ms), turn it back on.
 static esp_err_t psu_post(httpd_req_t *req)
 {
     if (!req_auth_ok(req)) {
@@ -939,43 +991,81 @@ static esp_err_t psu_post(httpd_req_t *req)
     char q[48], v[8], f[4] = "";
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
         httpd_query_key_value(q, "do", v, sizeof(v)) != ESP_OK ||
-        (strcmp(v, "on") != 0 && strcmp(v, "off") != 0)) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "do=on or do=off");
+        (strcmp(v, "on") != 0 && strcmp(v, "off") != 0 && strcmp(v, "reset") != 0)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "do=on, do=off or do=reset");
         return ESP_OK;
     }
-    if (!psu_enabled()) {
-        httpd_resp_set_status(req, "409 Conflict");
-        return httpd_resp_sendstr(req, "supply control is off, see /setup\n");
-    }
-    if (strcmp(v, "on") == 0) {
-        wake_request();
-        return httpd_resp_sendstr(req, "turning on\n");
-    }
     bool force = httpd_query_key_value(q, "force", f, sizeof(f)) == ESP_OK && strcmp(f, "1") == 0;
-    xSemaphoreTake(s_eth_mx, portMAX_DELAY);
-    bool silent = s_silent_since_ms >= 0 && now_ms() - s_silent_since_ms >= PSU_MANUAL_SILENT_MS;
-    esp_err_t e = ESP_OK;
-    if (force || silent) {
-        e = psu_set(false, force ? "http, forced" : "http");
-        psu_auto_reset(&s_psu_auto);
-    }
-    xSemaphoreGive(s_eth_mx);
-    if (!force && !silent) {
+    char msg[128];
+    if (!psu_enabled()) {
+        snprintf(msg, sizeof(msg), "supply control is off, see /setup");
         httpd_resp_set_status(req, "409 Conflict");
-        return httpd_resp_sendstr(req, "host is up or cannot be checked: add force=1 to cut power\n");
+    } else if (!power_action(v, force, msg, sizeof(msg))) {
+        httpd_resp_set_status(req, "409 Conflict");
     }
-    if (e != ESP_OK) {
-        httpd_resp_set_status(req, "500 Internal Server Error");
-        return httpd_resp_sendstr(req, "failed\n");
+    strlcat(msg, "\n", sizeof(msg));
+    return httpd_resp_sendstr(req, msg);
+}
+
+static char *mcp_status(void)
+{
+    char *b = malloc(STATUS_MAX);
+    if (b) {
+        status_json(b, STATUS_MAX);
     }
-    return httpd_resp_sendstr(req, "off\n");
+    return b;
+}
+
+// POST /mcp: Model Context Protocol, stateless Streamable HTTP with plain JSON answers. Same
+// credentials as the rest. GET gets the server's own 405, which tells clients there is no stream.
+#define MCP_BODY_MAX 4096
+static esp_err_t mcp_post(httpd_req_t *req)
+{
+    // Browsers send Origin, MCP clients outside a browser do not. Refusing it keeps a web page
+    // from using credentials the browser has saved for this board.
+    if (httpd_req_get_hdr_value_len(req, "Origin") > 0) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "not from a browser\n");
+    }
+    if (!req_auth_ok(req)) {
+        return ESP_OK;
+    }
+    if (req->content_len == 0 || req->content_len > MCP_BODY_MAX) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty or too long");
+        return ESP_FAIL; // closes the connection: the body was not read
+    }
+    char *body = malloc(req->content_len + 1);
+    if (!body) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    size_t got = 0;
+    while (got < req->content_len) {
+        int n = httpd_req_recv(req, body + got, req->content_len - got);
+        if (n <= 0) {
+            free(body);
+            return ESP_FAIL;
+        }
+        got += n;
+    }
+    body[got] = '\0';
+    const mcp_ops_t ops = { mcp_status, power_action, ota_running_version() };
+    int st;
+    char *out = mcp_rpc_handle(body, &ops, &st);
+    free(body);
+    httpd_resp_set_status(req, st == 200 ? "200 OK" : st == 202 ? "202 Accepted"
+                             : st == 400 ? "400 Bad Request" : "500 Internal Server Error");
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t e = httpd_resp_send(req, out ? out : "", out ? HTTPD_RESP_USE_STRLEN : 0);
+    free(out);
+    return e;
 }
 
 static void http_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 8 + BRINGUP_HTTP_HANDLERS + 2;
+    cfg.max_uri_handlers = 9 + BRINGUP_HTTP_HANDLERS + 2;
     // Phones on the setup hotspot open many probe connections and leave them idle. Without
     // purging, they fill the socket table and every new connection fails (accept error 23).
     cfg.lru_purge_enable = true;
@@ -1002,7 +1092,9 @@ static void http_start(void)
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &bt));
     static const httpd_uri_t psu = { .uri = "/psu", .method = HTTP_POST, .handler = psu_post };
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &psu));
-    ESP_LOGI(TAG, "POST /ota, /wol, /bt and /psu enabled; settings at /setup");
+    static const httpd_uri_t mcp = { .uri = "/mcp", .method = HTTP_POST, .handler = mcp_post };
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &mcp));
+    ESP_LOGI(TAG, "POST /ota, /wol, /bt, /psu and /mcp enabled; settings at /setup");
 }
 
 #if !HAVE_RECOVER

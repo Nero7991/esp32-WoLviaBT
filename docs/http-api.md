@@ -60,7 +60,30 @@ Works only with `psu_en` set, see [psu-control.md](psu-control.md).
 |---|---|---|---|
 | POST | `/psu?do=on` | admin | Same as a wake request |
 | POST | `/psu?do=off` | admin | Release PS_ON. Answers 409 unless the host has been silent for 60 s with the cable link up |
+| POST | `/psu?do=reset` | admin | Hard reset: cuts the power at once whatever the host is doing, waits 5 s, turns it back on. No `force` needed. If the supply was off, it only turns on |
 | POST | `/psu?do=off&force=1` | admin | Release PS_ON whatever the host is doing. This cuts its power |
+
+## MCP
+
+`POST /mcp` (admin) is a [Model Context Protocol](https://modelcontextprotocol.io) server on the
+board itself: Streamable HTTP, stateless, JSON answers, no event stream. Requests with an `Origin`
+header (web pages) get 403.
+
+| Tool | Effect |
+|---|---|
+| `status` | The status JSON above |
+| `power_on` | Same as `POST /psu?do=on`; without supply control it sends the magic packet only |
+| `power_off` | Same as `POST /psu?do=off`. Argument `force` (true or false) |
+| `hard_reset` | Same as `POST /psu?do=reset` |
+
+To add it to Claude Code (the password ends up in Claude's settings file):
+
+```
+claude mcp add --transport http --scope user bc250-power http://<board>/mcp \
+  --header "Authorization: Basic $(printf 'admin:<pw>' | base64)"
+```
+
+Any client with this password can cut the host's power.
 
 ## Bluetooth (experiments)
 
