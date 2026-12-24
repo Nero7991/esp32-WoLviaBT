@@ -24,7 +24,8 @@ usual.
 | Document | Contents |
 |---|---|
 | [Setup guide](docs/setup-guide.md) | Wiring, preparing the host, first-boot setup, Detect, moving the board, recovery |
-| [How it works](docs/how-it-works.md) | PS press detection, host check, wake path, hardware, future PS_ON wiring |
+| [How it works](docs/how-it-works.md) | PS press detection, host check, wake path, hardware |
+| [Supply control](docs/psu-control.md) | Optional: the board switches the ATX supply through PS_ON. Wiring, settings, limits |
 | [Power](docs/power.md) | Ethernet power-down, CPU frequency scaling, why there is no light sleep |
 | [HTTP API](docs/http-api.md) | Status, setup, wake, Bluetooth and OTA endpoints |
 | [Building and flashing](docs/building.md) | Toolchain, OTA, serial flashing, optional components |

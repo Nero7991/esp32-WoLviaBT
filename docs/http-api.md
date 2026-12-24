@@ -23,6 +23,7 @@ Fields in the status JSON:
 | `wol_target` | Host wired MAC the magic packet is sent to |
 | `uptime_s` | Seconds since boot |
 | `setup` | Why the board is in setup mode, or empty |
+| `psu` | `null` when supply control is off. Otherwise `on`, `pin` (level on GPIO4), `auto_off` (setting) and `counting` (host silent, turn-off pending) |
 | `recover` | Power-cycle counter and the last 8 reset reasons: 1 power-on, 3 software restart, 4 panic, 9 brownout |
 | `bt` | Bluetooth state: `bd_addr`, `pad`, `mode`, `scanning`, `host_up`, `presses` and the counters |
 
@@ -48,6 +49,18 @@ These come from esp-bringup.
 |---|---|---|---|
 | POST | `/wol` | admin | Send the magic packet. If Ethernet is powered down, it powers up first and replies before sending |
 | POST | `/wol?mac=aa:bb:cc:dd:ee:ff` | admin | Store the target MAC (same as the setup field) |
+
+With supply control enabled, `POST /wol` turns the supply on first.
+
+## Supply (PS_ON)
+
+Works only with `psu_en` set, see [psu-control.md](psu-control.md).
+
+| Method | Path | Auth | |
+|---|---|---|---|
+| POST | `/psu?do=on` | admin | Same as a wake request |
+| POST | `/psu?do=off` | admin | Release PS_ON. Answers 409 unless the host has been silent for 60 s with the cable link up |
+| POST | `/psu?do=off&force=1` | admin | Release PS_ON whatever the host is doing. This cuts its power |
 
 ## Bluetooth (experiments)
 

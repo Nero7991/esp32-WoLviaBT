@@ -24,6 +24,8 @@
 #include "ota_util.h"
 #include "nvs.h"
 #include "bt_wake.h"
+#include "psu.h"
+#include "psu_logic.h"
 #include "ping/ping_sock.h"
 #include "ota_httpd.h"
 #include "netserial.h"
@@ -287,6 +289,18 @@ static const bringup_field_t s_fields[] = {
       .type = BRINGUP_T_INT, .min = 10, .max = 600, .def = "30" },
     { .key = "eth_grace", .label = "Keep Ethernet on after the host goes off (s)", .group = "Power",
       .help = "Covers reboots", .type = BRINGUP_T_INT, .min = 0, .max = 3600, .def = "300" },
+    { .key = "psu_en", .label = "Switch the ATX supply (PS_ON on GPIO4)", .group = "Power supply",
+      .help = "Only with the board on the 5 V standby rail and the resistors fitted, see "
+              "docs/psu-control.md. Turning this off releases PS_ON, which cuts the host's power",
+      .type = BRINGUP_T_BOOL, .def = "0" },
+    { .key = "psu_auto", .label = "Turn the supply off after the host shuts down",
+      .group = "Power supply",
+      .help = "Judged by the host going silent on the Ethernet cable. A suspended or hung host "
+              "looks the same and loses power too",
+      .type = BRINGUP_T_BOOL, .def = "0" },
+    { .key = "psu_off_s", .label = "Silence before turning the supply off (s)",
+      .group = "Power supply", .help = "Must be longer than a reboot or a visit to the BIOS",
+      .type = BRINGUP_T_INT, .min = 60, .max = 3600, .def = "300" },
 };
 
 static void mac_to_str(const uint8_t m[6], char out[18])
@@ -467,6 +481,11 @@ static int64_t s_host_seen_ms, s_eth_hold_until_ms, s_probe_end_ms, s_next_probe
 static bool s_eth_save;
 static int s_eth_poll_s, s_eth_grace_s;
 static TaskHandle_t s_wake_task;
+static bool s_psu_auto_en;
+static int s_psu_off_s;
+static psu_auto_t s_psu_auto; // guarded by s_eth_mx, like every supply change after boot
+static int64_t s_silent_since_ms = -1; // link up and no reply since then; guarded by s_eth_mx
+#define PSU_MANUAL_SILENT_MS 60000    // longer than a host boot (34 to 36 s measured)
 #if HAVE_LEDGER
 static pl_state_t *s_pl_eth;
 #endif
@@ -512,13 +531,28 @@ static void ethp_set(ethp_t to, const char *why)
     ESP_LOGI(TAG, "ethernet power %s -> %s (%s)", s_ethp_names[from], s_ethp_names[to], why);
 }
 
+// Turn the supply on (when we control it) before the magic packet. The host powers on by itself when
+// 12 V appears; the packet covers a host that was shut down with the supply left on.
 // Magic packets go out from this task: a press may find Ethernet off, and the link then takes a
 // few seconds, which must not block the Bluetooth task.
 static void wake_task(void *arg)
 {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        xSemaphoreTake(s_eth_mx, portMAX_DELAY);
+        for (;;) {
+            xSemaphoreTake(s_eth_mx, portMAX_DELAY);
+            uint32_t wait = psu_enabled() ? psu_on_wait_ms() : 0;
+            if (!wait) {
+                break; // keeps the mutex
+            }
+            xSemaphoreGive(s_eth_mx);
+            vTaskDelay(pdMS_TO_TICKS(wait) + 1);
+        }
+        if (psu_enabled()) {
+            s_silent_since_ms = -1;
+            psu_auto_reset(&s_psu_auto); // a booting host must not be cut off by an old count
+            psu_set(true, "wake request");
+        }
         s_eth_hold_until_ms = now_ms() + WAKE_HOLD_MS;
         ethp_set(ETHP_ON, "wake request");
         xSemaphoreGive(s_eth_mx);
@@ -527,6 +561,9 @@ static void wake_task(void *arg)
         }
         if (!s_link_up) {
             ESP_LOGW(TAG, "wake: ethernet link did not come up in 8 s");
+            continue;
+        }
+        if (!mac_is_set(s_target)) {
             continue;
         }
         // Three packets: a NIC in standby that just renegotiated the link can miss the first.
@@ -546,7 +583,7 @@ static void wake_request(void)
 
 static void on_press(void)
 {
-    if (!mac_is_set(s_target)) {
+    if (!mac_is_set(s_target) && !psu_enabled()) {
         ESP_LOGW(TAG, "press detected but no WoL target set");
         return;
     }
@@ -564,13 +601,24 @@ static void host_watch_task(void *arg)
             s_host_seen_ms = now;
         }
         xSemaphoreTake(s_eth_mx, portMAX_DELAY);
+        if (up || s_ethp == ETHP_OFF || !s_link_up) {
+            s_silent_since_ms = -1;
+        } else if (s_silent_since_ms < 0) {
+            s_silent_since_ms = now;
+        }
+        if (s_psu_auto_en && psu_enabled() &&
+            psu_auto_step(&s_psu_auto, now, psu_is_on(), s_ethp != ETHP_OFF && s_link_up, up,
+                          (int64_t)s_psu_off_s * 1000)) {
+            psu_set(false, "host shut down");
+            psu_auto_reset(&s_psu_auto);
+        }
         if (s_ethp != ETHP_OFF) {
             ping_session_start(); // no-op while running, or until link and address are ready
         }
         switch (s_ethp) {
         case ETHP_ON:
             if (s_eth_save && !up && now - s_host_seen_ms > (int64_t)s_eth_grace_s * 1000 &&
-                now > s_eth_hold_until_ms) {
+                now > s_eth_hold_until_ms && !psu_auto_pending(&s_psu_auto)) {
                 ethp_set(ETHP_OFF, "host off");
                 s_next_probe_ms = now + (int64_t)s_eth_poll_s * 1000;
             }
@@ -677,7 +725,7 @@ static esp_err_t eth_start(void)
 
 static esp_err_t status_get(httpd_req_t *req)
 {
-    char body[1408], m[18], bt[768] = "null", rec[200] = "null";
+    char body[1536], m[18], bt[768] = "null", rec[200] = "null", psu[96] = "null";
     if (s_bt_running) {
         bt_wake_status_json(bt, sizeof(bt));
     }
@@ -686,14 +734,19 @@ static esp_err_t status_get(httpd_req_t *req)
         snprintf(rec, sizeof(rec), "null");
     }
 #endif
+    if (psu_enabled()) {
+        snprintf(psu, sizeof(psu), "{\"on\":%s,\"pin\":%d,\"auto_off\":%s,\"counting\":%s}",
+                 psu_is_on() ? "true" : "false", psu_pin_level(), s_psu_auto_en ? "true" : "false",
+                 psu_auto_pending(&s_psu_auto) ? "true" : "false");
+    }
     mac_str(s_target, m);
     snprintf(body, sizeof(body),
              "{\"app\":\"esp32-wol-via-bt\",\"version\":\"%s\",\"partition\":\"%s\","
              "\"ip\":\"%s\",\"eth_link\":%s,\"wol_target\":\"%s\",\"uptime_s\":%lld,"
-             "\"setup\":\"%s\",\"eth_power\":\"%s\",\"recover\":%s,\"bt\":%s}\n",
+             "\"setup\":\"%s\",\"eth_power\":\"%s\",\"psu\":%s,\"recover\":%s,\"bt\":%s}\n",
              ota_running_version(), ota_running_label(), s_ip, s_link_up ? "true" : "false",
              mac_is_set(s_target) ? m : "unset", (long long)(esp_timer_get_time() / 1000000),
-             bringup_active() ? bringup_reason() : "", s_ethp_names[s_ethp], rec, bt);
+             bringup_active() ? bringup_reason() : "", s_ethp_names[s_ethp], psu, rec, bt);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, body);
 }
@@ -853,6 +906,10 @@ static esp_err_t wol_post(httpd_req_t *req)
         return ESP_OK;
     }
 
+    if (psu_enabled()) {
+        wake_request(); // the supply first, then the packet
+        return httpd_resp_sendstr(req, "supply on, magic packet follows\n");
+    }
     if (!mac_is_set(s_target)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no target: POST /wol?mac=... first");
         return ESP_OK;
@@ -871,11 +928,54 @@ static esp_err_t wol_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "magic packet sent\n");
 }
 
+// POST /psu?do=on            same as a wake request
+// POST /psu?do=off[&force=1] release PS_ON. Cuts the host's power, so without force it is refused
+//                            unless the host has been silent for 60 s with the cable link up.
+static esp_err_t psu_post(httpd_req_t *req)
+{
+    if (!req_auth_ok(req)) {
+        return ESP_OK;
+    }
+    char q[48], v[8], f[4] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "do", v, sizeof(v)) != ESP_OK ||
+        (strcmp(v, "on") != 0 && strcmp(v, "off") != 0)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "do=on or do=off");
+        return ESP_OK;
+    }
+    if (!psu_enabled()) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "supply control is off, see /setup\n");
+    }
+    if (strcmp(v, "on") == 0) {
+        wake_request();
+        return httpd_resp_sendstr(req, "turning on\n");
+    }
+    bool force = httpd_query_key_value(q, "force", f, sizeof(f)) == ESP_OK && strcmp(f, "1") == 0;
+    xSemaphoreTake(s_eth_mx, portMAX_DELAY);
+    bool silent = s_silent_since_ms >= 0 && now_ms() - s_silent_since_ms >= PSU_MANUAL_SILENT_MS;
+    esp_err_t e = ESP_OK;
+    if (force || silent) {
+        e = psu_set(false, force ? "http, forced" : "http");
+        psu_auto_reset(&s_psu_auto);
+    }
+    xSemaphoreGive(s_eth_mx);
+    if (!force && !silent) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "host is up or cannot be checked: add force=1 to cut power\n");
+    }
+    if (e != ESP_OK) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "failed\n");
+    }
+    return httpd_resp_sendstr(req, "off\n");
+}
+
 static void http_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 7 + BRINGUP_HTTP_HANDLERS + 2;
+    cfg.max_uri_handlers = 8 + BRINGUP_HTTP_HANDLERS + 2;
     // Phones on the setup hotspot open many probe connections and leave them idle. Without
     // purging, they fill the socket table and every new connection fails (accept error 23).
     cfg.lru_purge_enable = true;
@@ -900,7 +1000,9 @@ static void http_start(void)
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &wol));
     static const httpd_uri_t bt = { .uri = "/bt", .method = HTTP_POST, .handler = bt_post };
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &bt));
-    ESP_LOGI(TAG, "POST /ota, /wol and /bt enabled; settings at /setup");
+    static const httpd_uri_t psu = { .uri = "/psu", .method = HTTP_POST, .handler = psu_post };
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &psu));
+    ESP_LOGI(TAG, "POST /ota, /wol, /bt and /psu enabled; settings at /setup");
 }
 
 #if !HAVE_RECOVER
@@ -1005,6 +1107,11 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_got_ip, NULL));
     ESP_ERROR_CHECK(bringup_init(&s_setup)); // decides bring-up mode, starts Wi-Fi
     target_load();
+    // A failure here must not stop the boot: OTA is the way to fix it.
+    ESP_ERROR_CHECK_WITHOUT_ABORT(psu_init(bringup_get_bool("psu_en", false)));
+    psu_auto_reset(&s_psu_auto);
+    s_psu_auto_en = bringup_get_bool("psu_auto", false);
+    s_psu_off_s = bringup_get_int("psu_off_s", 300);
     // CPU scales 160 MHz down to the crystal when idle. Light sleep stays off: the Ethernet MAC
     // (APB_FREQ_MAX while running) and the BR/EDR controller (NO_LIGHT_SLEEP, no 32 kHz crystal on
     // this board) would block it anyway; /api/power lists what is holding what.

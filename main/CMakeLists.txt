@@ -13,6 +13,6 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../components/esp-power-ledger/components/power_ledger")
     list(APPEND reqs power_ledger)
 endif()
-idf_component_register(SRCS "main.c" "bt_wake.c"
+idf_component_register(SRCS "main.c" "bt_wake.c" "psu.c" "psu_logic.c"
                        INCLUDE_DIRS "."
                        PRIV_REQUIRES ${reqs})
