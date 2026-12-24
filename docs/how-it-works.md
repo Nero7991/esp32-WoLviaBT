@@ -69,23 +69,6 @@ sends three packets 300 ms apart.
 
 This repo started as `esp32s3-WoLviaBT`, on the assumption the module was an ESP32-S3.
 
-## Future: the board switches the supply (PS_ON)
+## Supply control (PS_ON)
 
-Not built. The board would run from the ATX 5 V standby rail and switch PS_ON (the green wire) to
-ground to turn the 12 V rail on. The BC-250 would be set to power on when 12 V appears.
-
-```
-ATX 5VSB (purple) ---------> board (always on)
-board GPIO --switch--> ATX PS_ON (green) to GND
-ATX 12 V ---------> BC-250 (auto power on)
-```
-
-Open points:
-
-- PS_ON must be switched with an open-drain output or a transistor, never driven high from a 3.3 V
-  GPIO.
-- 5VSB current is limited (typically 2 to 3 A); check nothing else hangs on that rail.
-- Cutting 12 V is not a clean shutdown. Turning the supply off when the host has been down for a
-  while must tell a shutdown apart from a reboot, the BIOS, or suspend. The current Ethernet host
-  check would be the starting point.
-- Whether the BC-250's auto power-on works reliably with this supply is untested.
+Optional: the board can switch the ATX supply itself. See [psu-control.md](psu-control.md).

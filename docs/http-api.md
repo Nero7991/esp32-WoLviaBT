@@ -23,6 +23,7 @@ Fields in the status JSON:
 | `wol_target` | Host wired MAC the magic packet is sent to |
 | `uptime_s` | Seconds since boot |
 | `setup` | Why the board is in setup mode, or empty |
+| `psu` | `null` when supply control is off. Otherwise `on`, `pin` (level on GPIO4), `auto_off` (setting) and `counting` (host silent, turn-off pending) |
 | `recover` | Power-cycle counter and the last 8 reset reasons: 1 power-on, 3 software restart, 4 panic, 9 brownout |
 | `bt` | Bluetooth state: `bd_addr`, `pad`, `mode`, `scanning`, `host_up`, `presses` and the counters |
 
@@ -48,6 +49,41 @@ These come from esp-bringup.
 |---|---|---|---|
 | POST | `/wol` | admin | Send the magic packet. If Ethernet is powered down, it powers up first and replies before sending |
 | POST | `/wol?mac=aa:bb:cc:dd:ee:ff` | admin | Store the target MAC (same as the setup field) |
+
+With supply control enabled, `POST /wol` turns the supply on first.
+
+## Supply (PS_ON)
+
+Works only with `psu_en` set, see [psu-control.md](psu-control.md).
+
+| Method | Path | Auth | |
+|---|---|---|---|
+| POST | `/psu?do=on` | admin | Same as a wake request |
+| POST | `/psu?do=off` | admin | Release PS_ON. Answers 409 unless the host has been silent for 60 s with the cable link up |
+| POST | `/psu?do=reset` | admin | Hard reset: cuts the power at once whatever the host is doing, waits 5 s, turns it back on. No `force` needed. If the supply was off, it only turns on |
+| POST | `/psu?do=off&force=1` | admin | Release PS_ON whatever the host is doing. This cuts its power |
+
+## MCP
+
+`POST /mcp` (admin) is a [Model Context Protocol](https://modelcontextprotocol.io) server on the
+board itself: Streamable HTTP, stateless, JSON answers, no event stream. Requests with an `Origin`
+header (web pages) get 403.
+
+| Tool | Effect |
+|---|---|
+| `status` | The status JSON above |
+| `power_on` | Same as `POST /psu?do=on`; without supply control it sends the magic packet only |
+| `power_off` | Same as `POST /psu?do=off`. Argument `force` (true or false) |
+| `hard_reset` | Same as `POST /psu?do=reset` |
+
+To add it to Claude Code (the password ends up in Claude's settings file):
+
+```
+claude mcp add --transport http --scope user bc250-power http://<board>/mcp \
+  --header "Authorization: Basic $(printf 'admin:<pw>' | base64)"
+```
+
+Any client with this password can cut the host's power.
 
 ## Bluetooth (experiments)
 
