@@ -3,7 +3,16 @@
 The board can switch the BC-250's ATX supply through PS_ON# (the green wire). A press then turns
 the supply on, and the BC-250 boots because automatic power-on is enabled in its BIOS.
 
-**Status:** the firmware builds and the turn-off logic is host-tested. Not yet tested on hardware.
+**Status, 2026-12-24:** tested on the WT32-ETH01 with nothing connected to GPIO4 (firmware ca68c89):
+
+- on and off over HTTP, and the pin reads 0 and 1 to match;
+- a software restart while on: the firmware restored "on" and the pin read 0 afterwards;
+- `do=off` refused without `force=1` when the host cannot be checked;
+- turning on right after a turn-off waits about 5 s.
+
+**Not tested yet:** a real supply and the resistors, whether the pin has any gap *during* a restart
+(needs a scope, or a host that stays up through one), a PS press with supply control on, and
+automatic turn-off against a real host (its logic is host-tested in `main/test_host`).
 
 ## Wiring
 
