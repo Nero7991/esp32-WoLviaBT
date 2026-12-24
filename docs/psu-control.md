@@ -3,16 +3,18 @@
 The board can switch the BC-250's ATX supply through PS_ON# (the green wire). A press then turns
 the supply on, and the BC-250 boots because automatic power-on is enabled in its BIOS.
 
-**Status, 2026-12-24:** tested with the basement BC-250 and its ATX supply (firmware ca68c89).
+**Status, 2026-12-24:** tested with a BC-250 (wired MAC a8:a1:59:b2:0b:0a) and its ATX supply
+(firmware ca68c89 and 1f6bb1b).
 
 | Test | Result |
 |---|---|
 | `do=on` | Supply on, Ethernet link 5 s later, board sees the host up after 33 s |
 | Software restart of the board while the host runs | Host stayed up: seen again 4.6 s after the board's boot, no link drop |
 | `do=off` with the host not checkable | Refused without `force=1` |
+| `do=reset` | Supply off for 5.04 s, link down 1 s after the cut, host up 37 s after the cut |
 | On right after off (nothing on GPIO4) | Waits about 5 s |
 
-**Not tested yet:** `do=reset`, a PS press with supply control on, and automatic turn-off against a
+**Not tested yet:** a PS press with supply control on, and automatic turn-off against a
 real host (its logic is host-tested in `main/test_host`).
 
 **Seen while wiring:** with 15k fitted by mistake in place of the 330R, the supply did not turn on:
